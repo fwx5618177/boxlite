@@ -9,10 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"strings"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -88,6 +89,9 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
+	payload.AuthorizeMigrationStart = func(ctx context.Context) (string, error) {
+		return e.authorizeMigrationStart(ctx, job)
+	}
 	daemonVersion, err := e.backend.Start(ctx, job.ResourceId, payload)
 	if err != nil {
 		return nil, common.FormatRecoverableError(err)
@@ -96,6 +100,35 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 	return dto.StartBoxResponse{
 		DaemonVersion: daemonVersion,
 	}, nil
+}
+
+// Only a held source needs a fresh assignment. Never take the release key
+// from the delivered job, which may have arrived after a handoff.
+func (e *Executor) authorizeMigrationStart(ctx context.Context, job *apiclient.Job) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if job.ResourceType != "BOX" || job.Id == "" || job.ResourceId == "" {
+		return "", fmt.Errorf("invalid migration start assignment")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	caps := append(dto.LiveCapabilities(dto.CompiledCapabilities()), "migration-start")
+	current, response, err := e.client.JobsAPI.GetJob(ctx, job.Id).Capabilities(strings.Join(caps, ",")).Execute()
+	if response != nil && response.Body != nil {
+		response.Body.Close()
+	}
+	if err != nil || ctx.Err() != nil || current == nil || current.Id != job.Id ||
+		current.Type != apiclient.JOBTYPE_START_BOX || current.Status != apiclient.JOBSTATUS_IN_PROGRESS ||
+		current.ResourceType != "BOX" || current.ResourceId != job.ResourceId {
+		return "", fmt.Errorf("cannot confirm migration start assignment")
+	}
+	var grant map[string]string
+	if e.parsePayload(current.Payload, &grant) != nil || len(grant) != 1 || grant["migrationKey"] == "" ||
+		current.GetPayload() == job.GetPayload() {
+		return "", fmt.Errorf("missing migration start authorization")
+	}
+	return grant["migrationKey"], nil
 }
 
 func (e *Executor) stopBox(ctx context.Context, job *apiclient.Job) (any, error) {
